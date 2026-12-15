@@ -4,10 +4,10 @@ import (
 	"context"
 	_ "unsafe"
 
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common/ctx"
 	"github.com/xtls/xray-core/common/net"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/routing"
 )
 
 //go:linkname IndependentCancelCtx context.newCancelCtx
@@ -75,6 +75,11 @@ func ContentFromContext(ctx context.Context) *Content {
 		return content
 	}
 	return nil
+}
+
+func SkipDNSResolveFromContext(ctx context.Context) bool {
+	content := ContentFromContext(ctx)
+	return content != nil && content.SkipDNSResolve
 }
 
 func ContextWithIsReverseMux(ctx context.Context, isReverseMux bool) context.Context {

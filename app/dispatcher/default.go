@@ -6,30 +6,35 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xtls/xray-core/app/dns/types"
+	"github.com/xtls/xray-core/app/outbound"
+	"github.com/xtls/xray-core/app/policy"
+	"github.com/xtls/xray-core/app/router"
+	routing_session "github.com/xtls/xray-core/app/router/session"
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/pipe"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/session"
-	"github.com/xtls/xray-core/core"
-	"github.com/xtls/xray-core/features/dns"
-	"github.com/xtls/xray-core/features/outbound"
-	"github.com/xtls/xray-core/features/policy"
-	"github.com/xtls/xray-core/features/routing"
-	routing_session "github.com/xtls/xray-core/features/routing/session"
-	"github.com/xtls/xray-core/features/stats"
-	"github.com/xtls/xray-core/transport"
-	"github.com/xtls/xray-core/transport/pipe"
 	"golang.org/x/time/rate"
 )
 
 var errSniffingTimeout = errors.New("timeout on sniffing")
 
+// Native readers own attempted-input accounting, timeout and interruption.
+type nativeReader interface {
+	buf.TimeoutReader
+	common.Interruptible
+	SetUplinkCounter(stats.Counter)
+}
+
 type cachedReader struct {
 	sync.Mutex
-	reader buf.TimeoutReader // *pipe.Reader or *buf.TimeoutWrapperReader
+	reader buf.TimeoutReader
 	cache  buf.MultiBuffer
 }
 
@@ -87,47 +92,25 @@ func (r *cachedReader) Interrupt() {
 		r.cache = buf.ReleaseMulti(r.cache)
 	}
 	r.Unlock()
-	if p, ok := r.reader.(*pipe.Reader); ok {
-		p.Interrupt()
-	}
+	common.Interrupt(r.reader)
 }
 
 // DefaultDispatcher is a default implementation of Dispatcher.
 type DefaultDispatcher struct {
 	ohm    outbound.Manager
-	router routing.Router
-	policy policy.Manager
-	stats  stats.Manager
+	router *router.Router
+	policy *policy.Instance
+	stats  *stats.Instance
 	fdns   dns.FakeDNSEngine
 }
 
-func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		d := new(DefaultDispatcher)
-		if err := core.RequireFeatures(ctx, func(om outbound.Manager, router routing.Router, pm policy.Manager, sm stats.Manager, dc dns.Client) error {
-			core.OptionalFeatures(ctx, func(fdns dns.FakeDNSEngine) {
-				d.fdns = fdns
-			})
-			return d.Init(config.(*Config), om, router, pm, sm)
-		}); err != nil {
-			return nil, err
-		}
-		return d, nil
-	}))
-}
-
 // Init initializes DefaultDispatcher.
-func (d *DefaultDispatcher) Init(config *Config, om outbound.Manager, router routing.Router, pm policy.Manager, sm stats.Manager) error {
+func (d *DefaultDispatcher) Init(om outbound.Manager, router *router.Router, pm *policy.Instance, sm *stats.Instance, fakeDNS dns.FakeDNSEngine) {
 	d.ohm = om
 	d.router = router
 	d.policy = pm
 	d.stats = sm
-	return nil
-}
-
-// Type implements common.HasType.
-func (*DefaultDispatcher) Type() interface{} {
-	return routing.DispatcherType()
+	d.fdns = fakeDNS
 }
 
 // Start implements common.Runnable.
@@ -138,17 +121,17 @@ func (*DefaultDispatcher) Start() error {
 // Close implements common.Closable.
 func (*DefaultDispatcher) Close() error { return nil }
 
-func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *transport.Link) {
+func (d *DefaultDispatcher) getLink(ctx context.Context) (*buf.Link, *buf.Link) {
 	opt := pipe.OptionsFromContext(ctx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
 	downlinkReader, downlinkWriter := pipe.New(opt...)
 
-	inboundLink := &transport.Link{
+	inboundLink := &buf.Link{
 		Reader: downlinkReader,
 		Writer: uplinkWriter,
 	}
 
-	outboundLink := &transport.Link{
+	outboundLink := &buf.Link{
 		Reader: uplinkReader,
 		Writer: downlinkWriter,
 	}
@@ -191,7 +174,10 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 					limiter, _ := d.stats.GetOrRegisterRateLimiter(limiterName, rate.Limit(p.Stats.UplinkSpeedLimit), uplinkBurst)
 					inboundLink.Writer = NewRateLimitedWriter(inboundLink.Writer, limiter, c)
 				} else {
-					inboundLink.Writer = &SizeStatWriter{Counter: c, Writer: inboundLink.Writer}
+					inboundLink.Writer = &buf.SizeStatWriter{
+						Counter: c,
+						Writer:  inboundLink.Writer,
+					}
 				}
 			}
 		} else if p.Stats.UplinkSpeedLimit > 0 {
@@ -208,7 +194,10 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 					limiter, _ := d.stats.GetOrRegisterRateLimiter(limiterName, rate.Limit(p.Stats.DownlinkSpeedLimit), downlinkBurst)
 					inboundLink.Reader = NewRateLimitedReader(inboundLink.Reader, limiter, c)
 				} else {
-					inboundLink.Reader = &SizeStatReader{Counter: c, Reader: inboundLink.Reader}
+					outboundLink.Writer = &buf.SizeStatWriter{
+						Counter: c,
+						Writer:  outboundLink.Writer,
+					}
 				}
 			}
 		} else if p.Stats.DownlinkSpeedLimit > 0 {
@@ -221,14 +210,15 @@ func (d *DefaultDispatcher) getLink(ctx context.Context) (*transport.Link, *tran
 	return inboundLink, outboundLink
 }
 
-func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager stats.Manager, link *transport.Link) (*transport.Link, bool) {
+func WrapLink(ctx context.Context, policyManager *policy.Instance, statsManager *stats.Instance, link *buf.Link) (*buf.Link, bool) {
 	sessionInbound := session.InboundFromContext(ctx)
 	var user *protocol.MemoryUser
 	if sessionInbound != nil {
 		user = sessionInbound.User
 	}
 
-	link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader}
+	var uplinkCounter stats.Counter
+	var uplinkLimiter *rate.Limiter
 
 	if user != nil && len(user.Email) > 0 {
 		p := policyManager.ForLevel(user.Level)
@@ -258,18 +248,11 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 		downlinkBurst := calculateBurst(p.Stats.DownlinkSpeedLimit, p.Stats.BurstSize)
 		if p.Stats.UserUplink {
 			name := "user>>>" + user.Email + ">>>traffic>>>uplink"
-			if c, _ := statsManager.GetOrRegisterCounter(name); c != nil {
-				link.Reader.(*buf.TimeoutWrapperReader).Counter = c
-				if p.Stats.UplinkSpeedLimit > 0 {
-					limiterName := "user>>>" + user.Email + ">>>limit>>>uplink"
-					limiter, _ := statsManager.GetOrRegisterRateLimiter(limiterName, rate.Limit(p.Stats.UplinkSpeedLimit), uplinkBurst)
-					link.Reader = NewRateLimitedReader(link.Reader, limiter, nil)
-				}
-			}
-		} else if p.Stats.UplinkSpeedLimit > 0 {
+			uplinkCounter, _ = statsManager.GetOrRegisterCounter(name)
+		}
+		if p.Stats.UplinkSpeedLimit > 0 {
 			limiterName := "user>>>" + user.Email + ">>>limit>>>uplink"
-			limiter, _ := statsManager.GetOrRegisterRateLimiter(limiterName, rate.Limit(p.Stats.UplinkSpeedLimit), uplinkBurst)
-			link.Reader = NewRateLimitedReader(link.Reader, limiter, nil)
+			uplinkLimiter, _ = statsManager.GetOrRegisterRateLimiter(limiterName, rate.Limit(p.Stats.UplinkSpeedLimit), uplinkBurst)
 		}
 		if p.Stats.UserDownlink {
 			name := "user>>>" + user.Email + ">>>traffic>>>downlink"
@@ -283,7 +266,7 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 						c,
 					)
 				} else {
-					link.Writer = &SizeStatWriter{
+					link.Writer = &buf.SizeStatWriter{
 						Counter: c,
 						Writer:  link.Writer,
 					}
@@ -300,10 +283,18 @@ func WrapLink(ctx context.Context, policyManager policy.Manager, statsManager st
 		}
 	}
 
+	if reader, ok := link.Reader.(nativeReader); ok {
+		reader.SetUplinkCounter(uplinkCounter)
+	} else {
+		link.Reader = &buf.TimeoutWrapperReader{Reader: link.Reader, Counter: uplinkCounter}
+	}
+	if uplinkLimiter != nil {
+		link.Reader = NewRateLimitedReader(link.Reader, uplinkLimiter, nil)
+	}
 	return link, false
 }
 
-func trackOnlineIP(ctx context.Context, sm stats.Manager, email, ip string) {
+func trackOnlineIP(ctx context.Context, sm *stats.Instance, email, ip string) {
 	name := "user>>>" + email + ">>>online"
 	if om, _ := sm.GetOrRegisterOnlineMap(name); om != nil {
 		om.AddIP(ip)
@@ -346,7 +337,7 @@ func (d *DefaultDispatcher) shouldOverride(ctx context.Context, result SniffResu
 }
 
 // Dispatch implements routing.Dispatcher.
-func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*transport.Link, error) {
+func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destination) (*buf.Link, error) {
 	if !destination.IsValid() {
 		panic("Dispatcher: Invalid destination.")
 	}
@@ -377,7 +368,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 				reader: outbound.Reader.(*pipe.Reader),
 			}
 			outbound.Reader = cReader
-			result, err := sniffer(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
+			result, err := d.sniff(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
 			if err == nil {
 				content.Protocol = result.Protocol()
 			}
@@ -406,7 +397,7 @@ func (d *DefaultDispatcher) Dispatch(ctx context.Context, destination net.Destin
 }
 
 // DispatchLink implements routing.Dispatcher.
-func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *transport.Link) error {
+func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.Destination, outbound *buf.Link) error {
 	if !destination.IsValid() {
 		return errors.New("Dispatcher: Invalid destination.")
 	}
@@ -435,7 +426,7 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			reader: outbound.Reader.(buf.TimeoutReader),
 		}
 		outbound.Reader = cReader
-		result, err := sniffer(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
+		result, err := d.sniff(ctx, cReader, sniffingRequest.MetadataOnly, destination.Network)
 		if err == nil {
 			content.Protocol = result.Protocol()
 		}
@@ -463,11 +454,11 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 	return nil
 }
 
-func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network) (SniffResult, error) {
+func (d *DefaultDispatcher) sniff(ctx context.Context, cReader *cachedReader, metadataOnly bool, network net.Network) (SniffResult, error) {
 	payload := buf.NewWithSize(32767)
 	defer payload.Release()
 
-	sniffer := NewSniffer(ctx)
+	sniffer := NewSniffer(ctx, d.fdns)
 
 	metaresult, metadataErr := sniffer.SniffMetadata(ctx)
 
@@ -519,7 +510,7 @@ func sniffer(ctx context.Context, cReader *cachedReader, metadataOnly bool, netw
 	return contentResult, contentErr
 }
 
-func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
+func (d *DefaultDispatcher) routedDispatch(ctx context.Context, link *buf.Link, destination net.Destination) {
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 

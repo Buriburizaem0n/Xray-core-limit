@@ -19,7 +19,7 @@ type ipEntry struct {
 // OnlineMap is a refcount-based implementation of stats.OnlineMap.
 // IPs are tracked by reference counting: AddIP increments, RemoveIP decrements.
 // An IP is removed from the map when its reference count reaches zero.
-type OnlineMap struct {
+type onlineMapImpl struct {
 	entries map[string]ipEntry
 	access  sync.Mutex
 	count   atomic.Int64
@@ -27,14 +27,14 @@ type OnlineMap struct {
 }
 
 // NewOnlineMap creates a new OnlineMap instance.
-func NewOnlineMap() *OnlineMap {
-	return &OnlineMap{
+func NewOnlineMap() *onlineMapImpl {
+	return &onlineMapImpl{
 		entries: make(map[string]ipEntry),
 	}
 }
 
 // AddIP implements stats.OnlineMap.
-func (om *OnlineMap) AddIP(ip string) {
+func (om *onlineMapImpl) AddIP(ip string) {
 	if ip == localhostIPv4 || ip == localhostIPv6 {
 		return
 	}
@@ -55,7 +55,7 @@ func (om *OnlineMap) AddIP(ip string) {
 }
 
 // TryAddIP atomically checks if an IP can be added and adds it if allowed.
-func (om *OnlineMap) TryAddIP(ip string) bool {
+func (om *onlineMapImpl) TryAddIP(ip string) bool {
 	if ip == localhostIPv4 || ip == localhostIPv6 {
 		return true
 	}
@@ -83,14 +83,14 @@ func (om *OnlineMap) TryAddIP(ip string) bool {
 }
 
 // SetMaxIPs sets the maximum concurrent IPs allowed.
-func (om *OnlineMap) SetMaxIPs(max int) {
+func (om *onlineMapImpl) SetMaxIPs(max int) {
 	om.access.Lock()
 	defer om.access.Unlock()
 	om.maxIPs = max
 }
 
 // RemoveIP implements stats.OnlineMap.
-func (om *OnlineMap) RemoveIP(ip string) {
+func (om *onlineMapImpl) RemoveIP(ip string) {
 	om.access.Lock()
 	defer om.access.Unlock()
 	e, ok := om.entries[ip]
@@ -107,12 +107,12 @@ func (om *OnlineMap) RemoveIP(ip string) {
 }
 
 // Count implements stats.OnlineMap.
-func (om *OnlineMap) Count() int {
+func (om *onlineMapImpl) Count() int {
 	return int(om.count.Load())
 }
 
 // List implements stats.OnlineMap.
-func (om *OnlineMap) List() []string {
+func (om *onlineMapImpl) List() []string {
 	om.access.Lock()
 	defer om.access.Unlock()
 	ips := make([]string, 0, len(om.entries))
@@ -123,7 +123,7 @@ func (om *OnlineMap) List() []string {
 }
 
 // ForEach calls fn for each online IP. If fn returns false, iteration stops.
-func (om *OnlineMap) ForEach(fn func(string, int64) bool) {
+func (om *onlineMapImpl) ForEach(fn func(string, int64) bool) {
 	om.access.Lock()
 	defer om.access.Unlock()
 	for ip, e := range om.entries {

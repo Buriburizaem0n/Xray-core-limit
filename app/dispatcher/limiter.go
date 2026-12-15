@@ -9,9 +9,9 @@ import (
 
 	"golang.org/x/time/rate"
 
+	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/features/stats"
 )
 
 var errInvalidLimiterBurst = errors.New("rate limiter burst must be positive")

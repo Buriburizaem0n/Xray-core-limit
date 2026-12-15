@@ -9,8 +9,8 @@ import (
 
 	"golang.org/x/time/rate"
 
+	"github.com/xtls/xray-core/app/policy"
 	"github.com/xtls/xray-core/common/buf"
-	"github.com/xtls/xray-core/features/policy"
 )
 
 type dataAndErrorReader struct {

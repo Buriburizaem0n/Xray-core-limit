@@ -5,8 +5,10 @@ import (
 	goerrors "errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/xtls/xray-core/app/routing"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -14,17 +16,15 @@ import (
 	"github.com/xtls/xray-core/common/protocol/udp"
 	"github.com/xtls/xray-core/common/signal"
 	"github.com/xtls/xray-core/common/signal/done"
-	"github.com/xtls/xray-core/features/routing"
-	"github.com/xtls/xray-core/transport"
 )
 
 type ResponseCallback func(ctx context.Context, packet *udp.Packet)
 
 type connEntry struct {
-	link   *transport.Link
+	link   *buf.Link
 	timer  *signal.ActivityTimer
 	cancel context.CancelFunc
-	closed bool
+	closed atomic.Bool
 }
 
 func (c *connEntry) Close() error {
@@ -33,10 +33,9 @@ func (c *connEntry) Close() error {
 }
 
 func (c *connEntry) terminate() {
-	if c.closed {
+	if c.closed.Swap(true) {
 		panic("terminate called more than once")
 	}
-	c.closed = true
 	c.cancel()
 	common.Interrupt(c.link.Reader)
 	common.Interrupt(c.link.Writer)
@@ -77,7 +76,7 @@ func (v *Dispatcher) getInboundRay(ctx context.Context, dest net.Destination) (*
 	}
 
 	if v.conn != nil {
-		if v.conn.closed {
+		if v.conn.closed.Load() {
 			v.conn = nil
 		} else {
 			return v.conn, nil
@@ -144,7 +143,9 @@ func handleInput(ctx context.Context, conn *connEntry, dest net.Destination, cal
 
 		mb, err := input.ReadMultiBuffer()
 		if err != nil {
-			if !goerrors.Is(err, io.EOF) {
+			if conn.closed.Load() {
+				errors.LogDebugInner(ctx, err, "UDP input closed locally")
+			} else if !goerrors.Is(err, io.EOF) {
 				errors.LogInfoInner(ctx, err, "failed to handle UDP input")
 			}
 			return
